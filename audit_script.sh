@@ -1055,10 +1055,10 @@ check_kernel_status() {
         KC_STATUS="Installed but NOT working"
         local kc_uname
         kc_uname=$(kcarectl --uname 2>/dev/null | tr -d '[:space:]')
-        if kcarectl --info >/dev/null 2>&1 && [[ -n "$kc_uname" ]]; then
+        if kcarectl --info >/dev/null 2>&1; then
             KC_ACTIVE="yes"
-            KC_EFFECTIVE="$kc_uname"
-            if [[ "$kc_uname" != "$KERNEL_RUNNING" ]]; then
+            KC_EFFECTIVE="${kc_uname:-$KERNEL_RUNNING}"
+            if [[ -n "$kc_uname" && "$kc_uname" != "$KERNEL_RUNNING" ]]; then
                 KC_STATUS="Active - live patches applied"
             else
                 KC_STATUS="Active - no patches currently needed"
@@ -1075,14 +1075,16 @@ check_kernel_status() {
         fi
         [[ -n "$repo_kernel" ]] && KERNEL_UPDATE_AVAILABLE="Yes ($repo_kernel)"
 
-        if [[ "$KERNEL_UPDATE_AVAILABLE" != "No" ]]; then
-            if [[ "$KC_ACTIVE" == "yes" ]]; then
-                KERNEL_STATUS="Covered by KernelCare"
-                KERNEL_ANALYSIS="Update available but covered by KernelCare live-patching."
+        if [[ "$KC_ACTIVE" == "yes" ]]; then
+            KERNEL_STATUS="Covered by KernelCare"
+            if [[ "$KERNEL_UPDATE_AVAILABLE" != "No" ]]; then
+                KERNEL_ANALYSIS="Update available but ignored (covered by KernelCare live-patching)."
             else
-                KERNEL_STATUS="Update Available"
-                KERNEL_ANALYSIS="Kernel update available. Install and reboot, or deploy KernelCare."
+                KERNEL_ANALYSIS="KernelCare live-patching is active."
             fi
+        elif [[ "$KERNEL_UPDATE_AVAILABLE" != "No" ]]; then
+            KERNEL_STATUS="Update Available"
+            KERNEL_ANALYSIS="Kernel update available. Install and reboot, or deploy KernelCare."
         fi
     fi
 
@@ -1236,7 +1238,11 @@ check_package_updates() {
 check_system_version() {
     # The Operating System row represents kernel currency only.  Application
     # packages are reported separately as PHP, web server, database, or Other.
-    SYSTEM_UPDATE_STATUS="$KERNEL_STATUS"
+    if [[ "$KC_ACTIVE" == "yes" ]]; then
+        SYSTEM_UPDATE_STATUS="Covered by KernelCare"
+    else
+        SYSTEM_UPDATE_STATUS="$KERNEL_STATUS"
+    fi
     local kc_info=""
     [[ "$KC_ACTIVE" == "yes" ]] && kc_info="; KernelCare: $KC_STATUS"
     SYSTEM_LATEST="Running kernel: $KERNEL_RUNNING${kc_info}; kernel packages pending: ${KERNEL_UPDATE_COUNT:-0}${KERNEL_ANALYSIS:+; $KERNEL_ANALYSIS}"
@@ -2424,8 +2430,8 @@ generate_detailed_log() {
         echo "============================================================="
         report_item "Control Panel" "N/A" "No control panel installed on this server"
         report_item "Operating System" "$EOL_STATUS" "$DISTRO_NAME" "os_eol"
-        report_item "Software Stack" "$PHP_EOL_STATUS" "$PHP_EOL_DETAIL" "software_stack"
         report_item "CMS Lifetime" "$OUTDATED_CMS_STATUS" "$OUTDATED_CMS_DETAIL" "cms_update"
+        report_item "Software Stack" "$PHP_EOL_STATUS" "$PHP_EOL_DETAIL" "software_stack"
         echo
         echo "============================================================="
         echo " PROACTIVE DEFENCE"
@@ -2551,8 +2557,8 @@ tui_get_cat_items() {
         4)
             echo "Control Panel|N/A|No control panel installed on this server|control_panel"
             echo "Operating System EOL|$(portal_status "$EOL_STATUS")|${DISTRO_NAME:-Linux} ${OS_VERSION:-} (${EOL_STATUS:-Supported})|os_eol"
-            echo "Software Stack (PHP)|$(portal_status "$PHP_EOL_STATUS")|${PHP_EOL_DETAIL:-All versions supported}|software_stack"
             echo "CMS Lifetime|$(portal_status "$OUTDATED_CMS_STATUS")|${OUTDATED_CMS_DETAIL:-None}|cms_update"
+            echo "Software Stack (PHP)|$(portal_status "$PHP_EOL_STATUS")|${PHP_EOL_DETAIL:-All versions supported}|software_stack"
             ;;
         5)
             echo "/tmp Security|$(portal_status "$TMP_SEC_STATUS")|${TMP_SEC_DETAIL:-Warning}|tmp_security"
