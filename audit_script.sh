@@ -1821,7 +1821,7 @@ check_resource_usage() {
     echo "[DEBUG] Checking resource usage..."
     (( $(echo "$LOAD > $(nproc 2>/dev/null || echo 4)" | bc 2>/dev/null || echo 0) )) && CPU_STATUS="High" || CPU_STATUS="Optimal"
     [[ $RAM_PCT -gt 80 ]] && RAM_STATUS="High" || RAM_STATUS="Good"
-    [[ $DISK_PCT -gt 80 ]] && DISK_STATUS="Critical" || DISK_STATUS="Good"
+    [[ $DISK_PCT -gt 95 ]] && DISK_STATUS="Critical" || DISK_STATUS="Good"
 
     if [[ "$EMAIL_QUEUE" == "N/A" ]]; then
         EMAIL_STATUS="N/A"
