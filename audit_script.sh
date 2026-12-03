@@ -2062,7 +2062,7 @@ get_red_issue_and_rec() {
             ;;
         "ip_rdns")
             ITEM_ISSUE="IP RDNS is not configured properly in your server ($RDNS_DETAIL)."
-            ITEM_RECOMMENDATION="IP RDNS is not configured properly in your server."
+            ITEM_RECOMMENDATION="We recommend configuring the rDNS (PTR) record for the server's primary IP to match its hostname, especially if the server is intended for mail delivery, as missing or mismatched rDNS can cause emails to be rejected or marked as spam."
             ;;
         "malware_scan")
             ITEM_ISSUE="Malware scripts found in the server ($MALWARE_RESULT_DETAIL)."
