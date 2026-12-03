@@ -676,10 +676,12 @@ check_ssh_config() {
     SSH_PASSWORD_AUTH=$(awk '/^passwordauthentication/{print tolower($2)}' <<<"$sshd_out")
     SSH_PORT=$(awk '/^port /{print $2}' <<<"$sshd_out" | paste -sd, -)
 
-    if [[ "$ROOT_LOGIN_RAW" =~ ^(no|prohibit-password|without-password|forced-commands-only)$ ]]; then
-        ROOT_LOGIN_STATUS="Good (Disabled / Key Only)"
+    if [[ "$ROOT_LOGIN_RAW" == "no" ]]; then
+        ROOT_LOGIN_STATUS="Good (Disabled)"
     elif [[ -z "$ROOT_LOGIN_RAW" ]]; then
         ROOT_LOGIN_STATUS="Unknown"; ROOT_LOGIN_RAW="sshd -T failed (run as root?)"
+    elif [[ "$ROOT_LOGIN_RAW" =~ ^(prohibit-password|without-password|forced-commands-only)$ ]]; then
+        ROOT_LOGIN_STATUS="Enabled (Key Only)"
     else
         ROOT_LOGIN_STATUS="Enabled"
     fi
