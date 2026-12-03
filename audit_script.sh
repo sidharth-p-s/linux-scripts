@@ -2348,6 +2348,7 @@ Web Server Uptime : $HTTP_UPTIME
 
 | Audit Item | Status | Analysis / Recommendation |
 |---|---|---|
+| Control Panel | N/A | No control panel installed on this server |
 | Operating System / Kernel | $os_update_line | $SYSTEM_LATEST |
 | PHP | $([[ $PHP_UPDATE_COUNT -gt 0 ]] && echo "RED" || echo "GREEN") | $PHP_UPDATE_COUNT pending \| Installed: $PHP_VERSIONS \| Default: $PHP_DEFAULT |
 | CMS | $(portal_status "$OUTDATED_CMS_STATUS") | $OUTDATED_CMS_DETAIL |
@@ -2577,6 +2578,7 @@ tui_get_cat_items() {
             echo "Rootkit Scanner|$(portal_status "$ROOTKIT_SCANNER_STATUS")|${ROOTKIT_SCANNER_DETAIL:-Missing}|rootkit_scanner"
             ;;
         1)
+            echo "Control Panel|N/A|No control panel installed on this server|control_panel"
             echo "Operating System / Kernel|$(portal_status "$SYSTEM_UPDATE_STATUS")|${SYSTEM_LATEST:-Up to date}|os_kernel_update"
             echo "PHP Packages|$([[ ${PHP_UPDATE_COUNT:-0} -gt 0 ]] && echo 'RED' || echo 'GREEN')|${PHP_UPDATE_COUNT:-0} pending updates (Installed: ${PHP_VERSIONS:-None})|php_update"
             echo "CMS Installations|$(portal_status "$OUTDATED_CMS_STATUS")|${OUTDATED_CMS_DETAIL:-None}|cms_update"
