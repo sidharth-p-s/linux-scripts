@@ -1684,97 +1684,133 @@ check_php_eol() {
 check_php_functions_security() {
     echo "[DEBUG] Checking PHP functions security..."
     PHP_FUNC_STATUS="Unknown"
-    PHP_FUNC_DETAIL="No php.ini files or PHP binaries found"
+    PHP_FUNC_DETAIL="No active PHP CLI or PHP-FPM environments found"
+    PHP_INSECURE_LIST=""
 
-    local raw_inis=() ini
-    # System-wide php.ini files search across common directories
-    while IFS= read -r ini; do
-        [[ -f "$ini" ]] && raw_inis+=("$ini")
-    done < <(find /etc /usr/local /opt /usr -maxdepth 6 -type f -name 'php.ini' 2>/dev/null)
-
-    # Query installed PHP executables for loaded php.ini
-    local php_bins=()
-    while IFS= read -r pbin; do
-        [[ -x "$pbin" ]] && php_bins+=("$pbin")
-        local loaded_ini
-        loaded_ini=$("$pbin" --ini 2>/dev/null | awk -F: '/Loaded Configuration File:/{print $2}' | tr -d ' \t\r\n')
-        if [[ -n "$loaded_ini" && -f "$loaded_ini" && "$loaded_ini" != "(none)" ]]; then
-            raw_inis+=("$loaded_ini")
-        fi
-    done < <(find /usr /opt /usr/local -type f -name 'php*' -executable 2>/dev/null | grep -E '/bin/php[0-9.]*$' || true)
-
-    # PHP-FPM pool configs that may override disable_functions
-    while IFS= read -r ini; do
-        [[ -f "$ini" ]] && raw_inis+=("$ini")
-    done < <(find /etc /usr/local /opt -maxdepth 6 -type f -name '*.conf' 2>/dev/null | xargs grep -l 'disable_functions' 2>/dev/null || true)
-
-    local inis=()
-    if [[ ${#raw_inis[@]} -gt 0 ]]; then
-        mapfile -t inis < <(printf '%s\n' "${raw_inis[@]}" | sort -u | grep -v '^$')
-    fi
-
-    if [[ ${#inis[@]} -eq 0 && ${#php_bins[@]} -eq 0 ]]; then
-        export PHP_FUNC_STATUS PHP_FUNC_DETAIL
-        return
-    fi
-
-    local fully_secured=0 partial_secured=0 insecure=()
     local funcs=("exec" "shell_exec" "system" "passthru")
 
-    if [[ ${#inis[@]} -gt 0 ]]; then
-        for ini in "${inis[@]}"; do
-            local df
-            df=$(grep -iE '^[[:space:]]*disable_functions[[:space:]]*=' "$ini" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' "')
-
-            if [[ -z "$df" ]]; then
-                insecure+=("$ini")
-                continue
-            fi
-
-            local matched=0
-            for f in "${funcs[@]}"; do
-                if grep -qE "(^|,)${f}(,|$)" <<<"$df"; then
-                    ((matched++))
-                fi
-            done
-
-            if (( matched == ${#funcs[@]} )); then
-                ((fully_secured++))
-            elif (( matched > 0 )); then
-                ((partial_secured++))
-                insecure+=("$ini")
-            else
-                insecure+=("$ini")
+    _php_funcs_disabled() {
+        local df_val="${1:-}"
+        df_val=$(printf '%s' "$df_val" | tr -d ' "\r\t')
+        [[ -z "$df_val" || "$df_val" == "novalue" ]] && return 1
+        local f
+        for f in "${funcs[@]}"; do
+            if ! grep -qE "(^|,)${f}(,|$)" <<<"$df_val"; then
+                return 1
             fi
         done
-    fi
+        return 0
+    }
 
-    if [[ ${#php_bins[@]} -gt 0 ]]; then
-        for pbin in "${php_bins[@]}"; do
-            local runtime_df
-            runtime_df=$("$pbin" -r "echo ini_get('disable_functions');" 2>/dev/null | tr -d ' ')
-            if [[ -z "$runtime_df" ]]; then
-                insecure+=("$pbin")
-                continue
-            fi
+    local verified_count=0
+    local insecure=()
+    local unverified=()
 
-            local matched=0
-            for f in "${funcs[@]}"; do
-                if grep -qE "(^|,)${f}(,|$)" <<<"$runtime_df"; then
-                    ((matched++))
-                fi
-            done
+    # 1. Detect and verify active PHP CLI binaries
+    local -a cli_candidates=()
+    local pbin
+    for pbin in "$(command -v php 2>/dev/null)" "$(command -v lsphp 2>/dev/null)"; do
+        [[ -n "$pbin" ]] && cli_candidates+=("$pbin")
+    done
 
-            if (( matched == ${#funcs[@]} )); then
-                ((fully_secured++))
-            elif (( matched > 0 )); then
-                ((partial_secured++))
-                insecure+=("$pbin")
-            else
-                insecure+=("$pbin")
-            fi
-        done
-    fi
+    local prev_nullglob
+    prev_nullglob=$(shopt -p nullglob 2>/dev/null || echo "shopt -u nullglob")
+    shopt -s nullglob
+    cli_candidates+=(
+        /usr/bin/php[0-9]*
+        /usr/local/bin/php[0-9]*
+        /opt/cpanel/ea-php*/root/usr/bin/php
+        /opt/alt/php*/usr/bin/php
+        /opt/plesk/php/*/bin/php
+        /usr/local/lsws/lsphp*/bin/php
+        /usr/local/lsws/lsphp*/bin/lsphp
+    )
+    eval "$prev_nullglob"
+
+    local -A seen_cli_bins=()
+    for pbin in "${cli_candidates[@]}"; do
+        [[ -n "$pbin" && -f "$pbin" && -x "$pbin" ]] || continue
+        local real_bin
+        real_bin=$(readlink -f "$pbin" 2>/dev/null || echo "$pbin")
+        [[ -n "${seen_cli_bins[$real_bin]:-}" ]] && continue
+
+        local sapi_ver
+        sapi_ver=$("$real_bin" -r 'echo PHP_SAPI."|".PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)
+        [[ -z "$sapi_ver" ]] && continue
+
+        local sapi="${sapi_ver%%|*}"
+        local php_ver="${sapi_ver#*|}"
+        [[ "$sapi" == "cli" || "$sapi" == "litespeed" ]] || continue
+        seen_cli_bins["$real_bin"]=1
+
+        local ini_out loaded_ini="" ini_df=""
+        ini_out=$("$real_bin" --ini 2>/dev/null || true)
+        loaded_ini=$(awk -F: '/Loaded Configuration File:/{sub(/^[^:]*:[[:space:]]*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}' <<<"$ini_out")
+        if [[ -n "$loaded_ini" && "$loaded_ini" != "(none)" && -f "$loaded_ini" && -r "$loaded_ini" ]]; then
+            ini_df=$(grep -iE '^[[:space:]]*disable_functions[[:space:]]*=' "$loaded_ini" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d ' "\r\t')
+        fi
+
+        local runtime_df="" runtime_rc=0
+        runtime_df=$("$real_bin" -r "echo (string)ini_get('disable_functions');" 2>/dev/null) || runtime_rc=$?
+
+        if (( runtime_rc != 0 )); then
+            unverified+=("CLI $php_ver ($real_bin)")
+            continue
+        fi
+
+        ((verified_count++))
+        if ! _php_funcs_disabled "$runtime_df"; then
+            local label_src="$real_bin"
+            [[ -n "$loaded_ini" && "$loaded_ini" != "(none)" ]] && label_src="$loaded_ini"
+            insecure+=("CLI $php_ver ($label_src)")
+        elif [[ -n "$loaded_ini" && "$loaded_ini" != "(none)" && -f "$loaded_ini" && -r "$loaded_ini" ]] && [[ -n "$ini_df" ]] && ! _php_funcs_disabled "$ini_df"; then
+            insecure+=("CLI $php_ver ($loaded_ini)")
+        fi
+    done
+
+    # 2. Detect and verify actually running PHP-FPM master processes
+    local -a fpm_pids=()
+    mapfile -t fpm_pids < <(ps -eo pid=,args= 2>/dev/null | awk '/php-fpm: master process/{print $1}' || true)
+
+    local -A seen_fpm_bins=()
+    local fpid
+    for fpid in "${fpm_pids[@]}"; do
+        [[ -n "$fpid" ]] || continue
+        local fpm_bin=""
+        fpm_bin=$(readlink -f "/proc/${fpid}/exe" 2>/dev/null || true)
+
+        if [[ -z "$fpm_bin" || ! -x "$fpm_bin" ]]; then
+            unverified+=("PHP-FPM (PID $fpid)")
+            continue
+        fi
+
+        [[ -n "${seen_fpm_bins[$fpm_bin]:-}" ]] && continue
+        seen_fpm_bins["$fpm_bin"]=1
+
+        local fpm_ver="unknown"
+        fpm_ver=$("$fpm_bin" -v 2>/dev/null | awk 'NR==1 && $1=="PHP"{print $2; exit}' || echo "unknown")
+        [[ -z "$fpm_ver" ]] && fpm_ver="unknown"
+
+        local fpm_ini_out fpm_ini=""
+        fpm_ini_out=$("$fpm_bin" --ini 2>/dev/null || true)
+        fpm_ini=$(awk -F: '/Loaded Configuration File:/{sub(/^[^:]*:[[:space:]]*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit}' <<<"$fpm_ini_out")
+
+        local fpm_info_line="" fpm_df=""
+        fpm_info_line=$("$fpm_bin" -i 2>/dev/null | grep -iE '^disable_functions[[:space:]]*=>' | head -1 || true)
+
+        if [[ -z "$fpm_info_line" ]]; then
+            unverified+=("PHP-FPM $fpm_ver ($fpm_bin)")
+            continue
+        fi
+
+        fpm_df=$(awk -F'=>[[:space:]]*' '{print $2}' <<<"$fpm_info_line" | tr -d ' "\r\t')
+        ((verified_count++))
+        if ! _php_funcs_disabled "$fpm_df"; then
+            local fpm_src="$fpm_bin"
+            [[ -n "$fpm_ini" && "$fpm_ini" != "(none)" ]] && fpm_src="$fpm_ini"
+            insecure+=("PHP-FPM $fpm_ver ($fpm_src)")
+        fi
+    done
 
     local insecure_uniq=()
     if [[ ${#insecure[@]} -gt 0 ]]; then
@@ -1782,12 +1818,26 @@ check_php_functions_security() {
     fi
     PHP_INSECURE_LIST=$(printf '%s, ' "${insecure_uniq[@]}" | sed 's/, $//')
 
-    if [[ ${#insecure_uniq[@]} -eq 0 && fully_secured -gt 0 ]]; then
-        PHP_FUNC_STATUS="Good"
-        PHP_FUNC_DETAIL="Dangerous functions (exec, shell_exec, system, passthru) disabled in all PHP environments"
-    else
+    local unverified_uniq=()
+    if [[ ${#unverified[@]} -gt 0 ]]; then
+        mapfile -t unverified_uniq < <(printf '%s\n' "${unverified[@]}" | sort -u | grep -v '^$')
+    fi
+
+    if [[ ${#insecure_uniq[@]} -gt 0 ]]; then
         PHP_FUNC_STATUS="Not set"
         PHP_FUNC_DETAIL="Dangerous PHP functions (exec, shell_exec, system, passthru) are not disabled"
+    elif [[ $verified_count -eq 0 || ${#unverified_uniq[@]} -gt 0 ]]; then
+        PHP_FUNC_STATUS="Unknown"
+        if [[ ${#unverified_uniq[@]} -gt 0 ]]; then
+            local unverified_list
+            unverified_list=$(printf '%s, ' "${unverified_uniq[@]}" | sed 's/, $//')
+            PHP_FUNC_DETAIL="Unable to reliably verify PHP configuration for: $unverified_list"
+        else
+            PHP_FUNC_DETAIL="No active PHP CLI or PHP-FPM environments found"
+        fi
+    else
+        PHP_FUNC_STATUS="Good"
+        PHP_FUNC_DETAIL="Dangerous functions (exec, shell_exec, system, passthru) disabled in all active PHP environments"
     fi
 
     export PHP_FUNC_STATUS PHP_FUNC_DETAIL PHP_INSECURE_LIST
