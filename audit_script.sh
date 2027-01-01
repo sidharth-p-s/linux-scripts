@@ -2128,36 +2128,68 @@ check_third_party_software_eol() {
     fi
 
     # Build combined Software Stack status & detail (leaves PHP_EOL_STATUS/DETAIL unchanged)
-    local -a stack_parts=("PHP: ${PHP_EOL_DETAIL:-Unknown}")
-    local stack_has_eol=0 stack_all_good=1
+    local -a stack_parts=()
+    local stack_detected_count=0 stack_has_eol=0 stack_good_count=0 stack_has_unknown=0
 
-    [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
-    [[ "$PHP_EOL_STATUS" != *"Good"* ]] && stack_all_good=0
+    if [[ -n "${PHP_VERSIONS:-}" && "$PHP_VERSIONS" != "N/A" && "$PHP_VERSIONS" != "Unknown" && "$PHP_VERSIONS" != "Not Installed" ]]; then
+        ((stack_detected_count++))
+        stack_parts+=("PHP: ${PHP_EOL_DETAIL:-Unknown}")
+        if [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]]; then
+            stack_has_eol=1
+        elif [[ "$PHP_EOL_STATUS" == *"Good"* ]]; then
+            ((stack_good_count++))
+        else
+            stack_has_unknown=1
+        fi
+    fi
 
     if [[ "$DB_EOL_STATUS" != "N/A" ]]; then
+        ((stack_detected_count++))
         stack_parts+=("DB: $DB_EOL_DETAIL")
-        [[ "$(portal_status "$DB_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
-        [[ "$DB_EOL_STATUS" != "Good" ]] && stack_all_good=0
+        if [[ "$(portal_status "$DB_EOL_STATUS")" == "RED" ]]; then
+            stack_has_eol=1
+        elif [[ "$DB_EOL_STATUS" == "Good" ]]; then
+            ((stack_good_count++))
+        else
+            stack_has_unknown=1
+        fi
     fi
     if [[ "$WEB_EOL_STATUS" != "N/A" ]]; then
+        ((stack_detected_count++))
         stack_parts+=("Web: $WEB_EOL_DETAIL")
-        [[ "$(portal_status "$WEB_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
-        [[ "$WEB_EOL_STATUS" != "Good" ]] && stack_all_good=0
+        if [[ "$(portal_status "$WEB_EOL_STATUS")" == "RED" ]]; then
+            stack_has_eol=1
+        elif [[ "$WEB_EOL_STATUS" == "Good" ]]; then
+            ((stack_good_count++))
+        else
+            stack_has_unknown=1
+        fi
     fi
     if [[ "$OPENSSH_EOL_STATUS" != "N/A" ]]; then
+        ((stack_detected_count++))
         stack_parts+=("OpenSSH: $OPENSSH_EOL_DETAIL")
-        [[ "$(portal_status "$OPENSSH_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
-        [[ "$OPENSSH_EOL_STATUS" != "Good" ]] && stack_all_good=0
+        if [[ "$(portal_status "$OPENSSH_EOL_STATUS")" == "RED" ]]; then
+            stack_has_eol=1
+        elif [[ "$OPENSSH_EOL_STATUS" == "Good" ]]; then
+            ((stack_good_count++))
+        else
+            stack_has_unknown=1
+        fi
     fi
 
-    if (( stack_has_eol == 1 )); then
+    if (( stack_detected_count == 0 )); then
+        SOFTWARE_STACK_STATUS="N/A"
+        SOFTWARE_STACK_DETAIL="No PHP, Database, Web Server, or OpenSSH detected"
+    elif (( stack_has_eol == 1 )); then
         SOFTWARE_STACK_STATUS="EOL versions present"
-    elif (( stack_all_good == 1 )); then
+        SOFTWARE_STACK_DETAIL=$(printf '%s; ' "${stack_parts[@]}" | sed 's/; $//')
+    elif (( stack_good_count > 0 && stack_has_unknown == 0 )); then
         SOFTWARE_STACK_STATUS="Good"
+        SOFTWARE_STACK_DETAIL=$(printf '%s; ' "${stack_parts[@]}" | sed 's/; $//')
     else
-        SOFTWARE_STACK_STATUS="Unknown"
+        SOFTWARE_STACK_STATUS="Review"
+        SOFTWARE_STACK_DETAIL=$(printf '%s; ' "${stack_parts[@]}" | sed 's/; $//')
     fi
-    SOFTWARE_STACK_DETAIL=$(printf '%s; ' "${stack_parts[@]}" | sed 's/; $//')
 
     echo "[DEBUG] Database EOL : $DB_EOL_STATUS - $DB_EOL_DETAIL"
     echo "[DEBUG] Web Server EOL : $WEB_EOL_STATUS - $WEB_EOL_DETAIL"
@@ -2816,7 +2848,10 @@ generate_smart_summary() {
     if [[ "$(portal_status "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}")" == "RED" ]]; then
         stack_status="RED"
         stack_detail="OS: $EOL_STATUS - ${SOFTWARE_STACK_DETAIL:-PHP: $PHP_EOL_DETAIL}"
-    elif [[ "$EOL_STATUS" == "Supported" && "$PHP_EOL_STATUS" == *"Good"* && "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}" == "Good" ]]; then
+    elif [[ "${SOFTWARE_STACK_STATUS:-}" == "N/A" ]]; then
+        stack_status="N/A"
+        stack_detail="${SOFTWARE_STACK_DETAIL:-No PHP, Database, Web Server, or OpenSSH detected}"
+    elif [[ "$EOL_STATUS" == "Supported" && "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}" == "Good" ]]; then
         stack_status="GREEN"
         stack_detail="OS and software stack are vendor-supported (${SOFTWARE_STACK_DETAIL:-PHP: $PHP_EOL_DETAIL})"
     else
@@ -3461,18 +3496,33 @@ tui_get_item_details() {
             if command -v get_formatted_eol_php >/dev/null 2>&1; then
                 eol_php=$(get_formatted_eol_php 2>/dev/null || true)
             fi
-            local stack_findings="Installed PHP: ${PHP_VERSIONS:-None}"
-            if [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]]; then
-                stack_findings+="${NL}PHP EOL: ${eol_php:-$PHP_EOL_DETAIL}"
+            local php_present=1
+            [[ -z "${PHP_VERSIONS:-}" || "${PHP_VERSIONS:-}" == "N/A" || "${PHP_VERSIONS:-}" == "Unknown" || "${PHP_VERSIONS:-}" == "Not Installed" ]] && php_present=0
+
+            local stack_findings=""
+            if (( php_present == 1 )); then
+                stack_findings="Installed PHP: ${PHP_VERSIONS}"
+                if [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]]; then
+                    stack_findings+="${NL}PHP EOL: ${eol_php:-$PHP_EOL_DETAIL}"
+                else
+                    stack_findings+="${NL}PHP Status: ${PHP_EOL_DETAIL:-All versions are actively supported.}"
+                fi
             else
-                stack_findings+="${NL}PHP Status: ${PHP_EOL_DETAIL:-All versions are actively supported.}"
+                stack_findings="PHP: Not Installed"
             fi
             [[ -n "${DB_EOL_DETAIL:-}" && "${DB_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}Database: $DB_EOL_DETAIL"
             [[ -n "${WEB_EOL_DETAIL:-}" && "${WEB_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}Web Server: $WEB_EOL_DETAIL"
             [[ -n "${OPENSSH_EOL_DETAIL:-}" && "${OPENSSH_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}OpenSSH: $OPENSSH_EOL_DETAIL"
+            if [[ "$st" == "N/A" ]]; then
+                stack_findings="${det:-No PHP, Database, Web Server, or OpenSSH detected}"
+            fi
             ITEM_FINDINGS="$stack_findings"
-            if [[ "$st" != "RED" ]]; then
+            if [[ "$st" == "GREEN" ]]; then
                 ITEM_RECOMMENDATION="Software stack lifecycle status verified."
+            elif [[ "$st" == "CHECK" ]]; then
+                ITEM_RECOMMENDATION="Some detected software stack components could not be verified automatically; review versions manually."
+            elif [[ "$st" == "N/A" ]]; then
+                ITEM_RECOMMENDATION="No supported software stack components were detected."
             fi
             ;;
         "tmp_security")
