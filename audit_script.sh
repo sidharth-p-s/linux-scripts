@@ -1455,8 +1455,10 @@ check_backups() {
         fi
     done
 
-    if grep -RiqE 'backup|rsync|borg|restic|duplicity|rdiff|tar' \
-        /etc/crontab /etc/cron.d /var/spool/cron 2>/dev/null; then
+    if {
+        [[ -f /etc/crontab ]] && cat /etc/crontab
+        find /etc/cron.d /var/spool/cron -maxdepth 2 -type f -exec cat {} + 2>/dev/null
+    } | awk '!/^[[:space:]]*(#|$)/ && tolower($0) ~ /backup|rsync|borg|restic|duplicity|rdiff|tar/ { found=1; exit } END { exit !found }'; then
         cron_found="Yes"
     fi
 
@@ -2593,11 +2595,11 @@ get_red_issue_and_rec() {
             fi
             if [[ "$(portal_status "$DB_EOL_STATUS")" == "RED" ]]; then
                 stack_issues+=("End of Life database version(s) detected: ${DB_EOL_FOUND:-$DB_EOL_DETAIL}")
-                stack_recs+=("Installed database version(s) reached End of Life and no longer receive upstream security patches. We recommend planning an upgrade to a supported release (see details for recommended version).")
+                stack_recs+=("Installed database version(s) reached End of Life and no longer receive upstream security patches. We recommend planning an upgrade to a supported release.")
             fi
             if [[ "$(portal_status "$WEB_EOL_STATUS")" == "RED" ]]; then
                 stack_issues+=("End of Life web server version(s) detected: ${WEB_EOL_FOUND:-$WEB_EOL_DETAIL}")
-                stack_recs+=("Installed web server version(s) reached End of Life and no longer receive upstream security patches. We recommend upgrading to a supported release (see details for recommended version).")
+                stack_recs+=("Installed web server version(s) reached End of Life and no longer receive upstream security patches. We recommend upgrading to a supported release.")
             fi
             if [[ "$(portal_status "$OPENSSH_EOL_STATUS")" == "RED" ]]; then
                 stack_issues+=("OpenSSH security support ended with EOL OS ($OS_NAME $OS_VERSION): $OPENSSH_EOL_DETAIL")
@@ -3433,7 +3435,7 @@ tui_get_item_details() {
         "local_backup"|"remote_backup"|"daily_backup"|"weekly_backup"|"monthly_backup"|"backup_retention"|"backup_last"|"backup_size")
             local cron_backups=""
             if command -v crontab >/dev/null 2>&1; then
-                cron_backups=$(crontab -l 2>/dev/null | grep -Ei 'backup|dump|tar|rsync|rclone|s3' || true)
+                cron_backups=$(crontab -l 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -Ei 'backup|dump|tar|rsync|rclone|s3' || true)
             fi
             if [[ "$st" == "RED" ]]; then
                 ITEM_FINDINGS="Backup Status: $det${NL}Detected Crontab Backups:${NL}${cron_backups:-None detected in crontab}"
@@ -3699,11 +3701,17 @@ run_audit_tui() {
     local log_scroll=0
     local item_scroll=0
     local bot_scroll=0
+    local bot_next_scroll=0
+    local bot_has_more=0
+    local -a bot_page_stack=()
+    local log_page_size=10
     local status_msg=""
     local show_help=0
     local in_drilldown=0
     local drill_scroll=0
     local max_drill_scroll=0
+    local drill_page_size=10
+    local drill_total_lines=0
 
     local term_lines=25 term_cols=80
     get_term_size() {
@@ -3916,6 +3924,8 @@ run_audit_tui() {
                         active_log_ref="summary_lines"
                     fi
                     log_count=${#active_log_ref[@]}
+                    log_page_size=$(( top_h - 2 ))
+                    (( log_page_size < 1 )) && log_page_size=1
 
                     if (( r == 0 )); then
                         local fl_hdr=" FILE: $log_name ($log_count lines)"
@@ -4032,9 +4042,9 @@ run_audit_tui() {
         local bot_end=$(( body_h + 2 ))    # screen row of last bottom line
         local avail_bot=$(( bot_end - bot_start + 1 ))
         local total_blines=${#_blines[@]}
-        local max_bot_scroll=$(( total_blines - avail_bot ))
-        (( max_bot_scroll < 0 )) && max_bot_scroll=0
-        (( bot_scroll > max_bot_scroll )) && bot_scroll=$max_bot_scroll
+        if (( bot_scroll >= total_blines )); then
+            bot_scroll=$(( total_blines > 0 ? total_blines - 1 : 0 ))
+        fi
         (( bot_scroll < 0 )) && bot_scroll=0
 
         local bot_r
@@ -4045,6 +4055,8 @@ run_audit_tui() {
         # Render _blines starting from bot_scroll offset
         buf+=$'\033['"${bot_start};1H"
         local cur_screen_row=$bot_start
+        bot_next_scroll=$bot_scroll
+        bot_has_more=0
         local bi
         for (( bi=bot_scroll; bi<total_blines; bi++ )); do
             # Reserve last row for overflow hint if needed
@@ -4069,6 +4081,8 @@ run_audit_tui() {
                 (( dn_pad < 0 )) && dn_pad=0
                 buf+=$'\033['"${cur_screen_row};1H"$'\033[2K'
                 buf+="${BG_SCROLL_HINT}${dn_msg}$(printf '%*s' $dn_pad '')${C_RESET}"
+                bot_next_scroll=$bi
+                bot_has_more=1
                 break
             fi
 
@@ -4089,6 +4103,8 @@ run_audit_tui() {
                     (( dn_pad2 < 0 )) && dn_pad2=0
                     buf+=$'\033['"${cur_screen_row};1H"$'\033[2K'
                     buf+="${BG_SCROLL_HINT}${dn_msg2}$(printf '%*s' $dn_pad2 '')${C_RESET}"
+                    bot_next_scroll=$bi
+                    bot_has_more=1
                     break
                 fi
                 if (( rows_used > rows_avail )); then
@@ -4172,9 +4188,12 @@ run_audit_tui() {
                 # Scrollable Findings Area
                 local findings_area_h=$(( mh - 8 ))
                 (( findings_area_h < 4 )) && findings_area_h=4
-                max_drill_scroll=$(( ${#f_lines[@]} - findings_area_h ))
+                drill_page_size=$findings_area_h
+                drill_total_lines=${#f_lines[@]}
+                max_drill_scroll=$(( drill_total_lines - findings_area_h ))
                 (( max_drill_scroll < 0 )) && max_drill_scroll=0
-                (( drill_scroll > max_drill_scroll )) && drill_scroll=$max_drill_scroll
+                (( drill_total_lines > 0 && drill_scroll >= drill_total_lines )) && drill_scroll=$(( drill_total_lines - 1 ))
+                (( drill_total_lines == 0 )) && drill_scroll=0
                 (( drill_scroll < 0 )) && drill_scroll=0
 
                 # Row 3: Section Divider
@@ -4227,9 +4246,12 @@ run_audit_tui() {
                 # NON-RED ITEM: Findings area gets full height, no Issue / Recommendation
                 local findings_area_h=$(( mh - 4 ))
                 (( findings_area_h < 4 )) && findings_area_h=4
-                max_drill_scroll=$(( ${#f_lines[@]} - findings_area_h ))
+                drill_page_size=$findings_area_h
+                drill_total_lines=${#f_lines[@]}
+                max_drill_scroll=$(( drill_total_lines - findings_area_h ))
                 (( max_drill_scroll < 0 )) && max_drill_scroll=0
-                (( drill_scroll > max_drill_scroll )) && drill_scroll=$max_drill_scroll
+                (( drill_total_lines > 0 && drill_scroll >= drill_total_lines )) && drill_scroll=$(( drill_total_lines - 1 ))
+                (( drill_total_lines == 0 )) && drill_scroll=0
                 (( drill_scroll < 0 )) && drill_scroll=0
 
                 # Row 2: Section Divider
@@ -4287,7 +4309,7 @@ run_audit_tui() {
                 "  ← / h , → / l   : Switch pane"
                 "  Enter / d       : Drill-down / View full details"
                 "  1 - 9           : Direct jump to category 1 to 9"
-                "  PgUp / PgDn     : Scroll logs or drill-down (10 lines)"
+                "  PgUp / PgDn     : Previous / next fresh page"
                 "  s / S           : Show report export locations"
                 "  ?               : Toggle this help overlay"
                 "  q / Q / ESC     : Exit TUI or close modal"
@@ -4446,11 +4468,12 @@ run_audit_tui() {
                         local step=$(( wheel_ticks * 3 ))
                         (( drill_scroll + step <= max_drill_scroll )) && (( drill_scroll += step )) || drill_scroll=$max_drill_scroll
                         ;;
-                    "${ESC}[5~"|"${ESC}[5;2~") # PgUp
-                        (( drill_scroll >= 10 )) && (( drill_scroll -= 10 )) || drill_scroll=0
+                    "${ESC}[5~"|"${ESC}[5;2~") # PgUp (full previous fresh page)
+                        (( drill_scroll >= drill_page_size )) && (( drill_scroll -= drill_page_size )) || drill_scroll=0
                         ;;
-                    "${ESC}[6~"|"${ESC}[6;2~") # PgDn
-                        (( drill_scroll + 10 <= max_drill_scroll )) && (( drill_scroll += 10 )) || drill_scroll=$max_drill_scroll
+                    "${ESC}[6~"|"${ESC}[6;2~") # PgDn (full next fresh page)
+                        local next_drill=$(( drill_scroll + drill_page_size ))
+                        (( next_drill < drill_total_lines )) && drill_scroll=$next_drill
                         ;;
                     "${ESC}[1~"|"${ESC}[7~"|"${ESC}[H"|"${ESC}OH") # Home
                         drill_scroll=0
@@ -4488,6 +4511,7 @@ run_audit_tui() {
                             log_scroll=0
                             item_scroll=0
                             bot_scroll=0
+                            bot_page_stack=()
                         fi
                     elif (( cur_cat >= 7 )); then
                         local step=$(( wheel_ticks * 3 ))
@@ -4495,6 +4519,7 @@ run_audit_tui() {
                     else
                         (( cur_item >= wheel_ticks )) && (( cur_item -= wheel_ticks )) || cur_item=0
                         bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 WHEEL_DOWN) # Mouse Wheel Down
@@ -4505,6 +4530,7 @@ run_audit_tui() {
                             log_scroll=0
                             item_scroll=0
                             bot_scroll=0
+                            bot_page_stack=()
                         fi
                     elif (( cur_cat >= 7 )); then
                         local -n cur_log_arr
@@ -4519,6 +4545,7 @@ run_audit_tui() {
                         (( cur_item + wheel_ticks < max_it )) && (( cur_item += wheel_ticks )) || cur_item=$(( max_it - 1 ))
                         (( cur_item < 0 )) && cur_item=0
                         bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 "${ESC}[A"|"${ESC}OA"|"${ESC}[1;2A"|"${ESC}[1;5A"|k|K) # UP
@@ -4529,6 +4556,7 @@ run_audit_tui() {
                             log_scroll=0
                             item_scroll=0
                             bot_scroll=0
+                            bot_page_stack=()
                         fi
                     elif (( cur_cat >= 7 )); then
                         local step=$(( arrow_ticks * 3 ))
@@ -4540,6 +4568,7 @@ run_audit_tui() {
                             cur_item=0
                         fi
                         bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 "${ESC}[B"|"${ESC}OB"|"${ESC}[1;2B"|"${ESC}[1;5B"|j|J) # DOWN
@@ -4550,6 +4579,7 @@ run_audit_tui() {
                             log_scroll=0
                             item_scroll=0
                             bot_scroll=0
+                            bot_page_stack=()
                         fi
                     elif (( cur_cat >= 7 )); then
                         local -n cur_log_arr
@@ -4564,6 +4594,7 @@ run_audit_tui() {
                         (( cur_item + arrow_ticks < max_it )) && (( cur_item += arrow_ticks )) || cur_item=$(( max_it - 1 ))
                         (( cur_item < 0 )) && cur_item=0
                         bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 "${ESC}[D"|"${ESC}OD") # LEFT
@@ -4589,35 +4620,40 @@ run_audit_tui() {
                     fi
                     ;;
 
-                "${ESC}[5~"|"${ESC}[5;2~") # PgUp
+                "${ESC}[5~"|"${ESC}[5;2~") # PgUp (full previous fresh page)
                     if (( pane_focus == 0 )); then
                         cur_cat=0
                         cur_item=0
                         bot_scroll=0
+                        bot_page_stack=()
                     elif (( cur_cat <= 6 )); then
-                        # Scroll bot pane findings up
-                        (( bot_scroll >= 5 )) && (( bot_scroll -= 5 )) || bot_scroll=0
+                        if (( ${#bot_page_stack[@]} > 0 )); then
+                            local prev_idx=$(( ${#bot_page_stack[@]} - 1 ))
+                            bot_scroll="${bot_page_stack[prev_idx]}"
+                            unset 'bot_page_stack[prev_idx]'
+                        else
+                            bot_scroll=0
+                        fi
                     else
-                        (( log_scroll >= 10 )) && (( log_scroll -= 10 )) || log_scroll=0
+                        (( log_scroll >= log_page_size )) && (( log_scroll -= log_page_size )) || log_scroll=0
                     fi
                     ;;
-                "${ESC}[6~"|"${ESC}[6;2~") # PgDn
+                "${ESC}[6~"|"${ESC}[6;2~") # PgDn (full next fresh page)
                     if (( pane_focus == 0 )); then
                         cur_cat=8
                         cur_item=0
                         bot_scroll=0
+                        bot_page_stack=()
                     elif (( cur_cat <= 6 )); then
-                        # Scroll bot pane findings down
-                        local -n cur_arr_pg="cat_items_${cur_cat}"
-                        local max_bot_pg=$(( ${#_blines[@]} - 1 ))
-                        (( max_bot_pg < 0 )) && max_bot_pg=0
-                        (( bot_scroll + 5 <= max_bot_pg )) && (( bot_scroll += 5 )) || bot_scroll=$max_bot_pg
+                        if (( bot_has_more == 1 && bot_next_scroll > bot_scroll )); then
+                            bot_page_stack+=("$bot_scroll")
+                            bot_scroll=$bot_next_scroll
+                        fi
                     else
                         local -n cur_log_arr_pg
                         (( cur_cat == 7 )) && cur_log_arr_pg="findings_lines" || cur_log_arr_pg="summary_lines"
-                        local max_pg=$(( ${#cur_log_arr_pg[@]} - 5 ))
-                        (( max_pg < 0 )) && max_pg=0
-                        (( log_scroll + 10 <= max_pg )) && (( log_scroll += 10 )) || log_scroll=$max_pg
+                        local next_log=$(( log_scroll + log_page_size ))
+                        (( next_log < ${#cur_log_arr_pg[@]} )) && log_scroll=$next_log
                     fi
                     ;;
                 "${ESC}[1~"|"${ESC}[7~"|"${ESC}[H"|"${ESC}OH") # Home
@@ -4626,9 +4662,13 @@ run_audit_tui() {
                         cur_item=0
                         log_scroll=0
                         item_scroll=0
+                        bot_scroll=0
+                        bot_page_stack=()
                     else
                         cur_item=0
                         log_scroll=0
+                        bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 "${ESC}[4~"|"${ESC}[8~"|"${ESC}[F"|"${ESC}OF") # End
@@ -4637,6 +4677,8 @@ run_audit_tui() {
                         cur_item=0
                         log_scroll=0
                         item_scroll=0
+                        bot_scroll=0
+                        bot_page_stack=()
                     elif (( cur_cat >= 7 )); then
                         local -n cur_log_arr_end
                         (( cur_cat == 7 )) && cur_log_arr_end="findings_lines" || cur_log_arr_end="summary_lines"
@@ -4647,6 +4689,8 @@ run_audit_tui() {
                         local -n cur_arr_end="cat_items_${cur_cat}"
                         local max_it=${#cur_arr_end[@]}
                         (( max_it > 0 )) && cur_item=$(( max_it - 1 ))
+                        bot_scroll=0
+                        bot_page_stack=()
                     fi
                     ;;
                 1|2|3|4|5|6|7|8|9)
@@ -4655,6 +4699,8 @@ run_audit_tui() {
                         cur_item=0
                         log_scroll=0
                         item_scroll=0
+                        bot_scroll=0
+                        bot_page_stack=()
                         pane_focus=0
                     fi
                     ;;
