@@ -1681,6 +1681,493 @@ check_php_eol() {
     export PHP_EOL_STATUS PHP_EOL_DETAIL
 }
 
+#-------------------------------------------------------------------------------
+# Third-party software EOL checks via endoflife.date API v1
+# (Database, Web Server, OpenSSH - leaves existing PHP EOL check unchanged)
+#-------------------------------------------------------------------------------
+
+_eol_strip_pkg_ver() {
+    local v="$1"
+    # Strip Debian/RPM epoch prefix (e.g. 1:10.6.23-0ubuntu0.22.04.1 -> 10.6.23)
+    v="${v#*:}"
+    # Strip distro revision / metadata suffix
+    v="${v%%-*}"
+    v="${v%%+*}"
+    v="${v%%~*}"
+    echo "$v"
+}
+
+_eol_fetch_json() {
+    local url="$1"
+    local out_file="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 5 --max-time 10 -H "Accept: application/json" "$url" -o "$out_file" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$out_file" --timeout=10 --header="Accept: application/json" "$url" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+_eol_api_lookup() {
+    # Args: $1=endoflife.date slug, $2=detected upstream version
+    # Outputs: STATE|CYCLE|EOL_DATE|RECOMMENDED
+    #   STATE: EOL | SUPPORTED | UNKNOWN
+    local product="$1"
+    local version="$2"
+    local cache_dir="${STATE_DIR:-/tmp}"
+    local cache_file="$cache_dir/eol_${product}.json"
+    local api_url="https://endoflife.date/api/v1/products/${product}/"
+
+    if [[ ! -s "$cache_file" ]]; then
+        if ! _eol_fetch_json "$api_url" "$cache_file" || [[ ! -s "$cache_file" ]]; then
+            rm -f "$cache_file" 2>/dev/null || true
+            echo "UNKNOWN|${version}|none|none"
+            return 0
+        fi
+    fi
+
+    # 1. Preferred parser: python3
+    if command -v python3 >/dev/null 2>&1; then
+        local py_out
+        py_out=$(python3 - "$cache_file" "$version" << 'PYEOF' 2>/dev/null
+import datetime
+import json
+import re
+import sys
+
+path, ver = sys.argv[1], sys.argv[2].strip()
+with open(path, "r", encoding="utf-8", errors="replace") as f:
+    data = json.load(f)
+
+if isinstance(data, dict):
+    res = data.get("result") or data.get("data") or data
+    releases = res.get("releases") if isinstance(res, dict) else []
+else:
+    releases = data if isinstance(data, list) else []
+
+if not isinstance(releases, list) or not releases:
+    print(f"UNKNOWN|{ver}|none|none")
+    sys.exit(0)
+
+def ver_key(name):
+    nums = re.findall(r"\d+", str(name))
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+def is_eol_flag(rel):
+    val = rel.get("isEol")
+    if isinstance(val, bool):
+        return val
+    eol_from = rel.get("eolFrom")
+    if isinstance(eol_from, str) and re.match(r"^\d{4}-\d{2}-\d{2}", eol_from):
+        today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        return eol_from[:10] <= today
+    return None
+
+# Candidate cycle names from most specific to least specific
+candidates = [ver]
+m_mm = re.match(r"^(\d+\.\d+)", ver)
+m_maj = re.match(r"^(\d+)", ver)
+if m_mm and m_mm.group(1) not in candidates:
+    candidates.append(m_mm.group(1))
+if m_maj and m_maj.group(1) not in candidates:
+    candidates.append(m_maj.group(1))
+
+by_name = {str(r.get("name", "")): r for r in releases if isinstance(r, dict)}
+matched = None
+for cand in candidates:
+    if cand in by_name:
+        matched = by_name[cand]
+        break
+
+if matched is None:
+    print(f"UNKNOWN|{ver}|none|none")
+    sys.exit(0)
+
+cycle = str(matched.get("name", ver))
+eol_bool = is_eol_flag(matched)
+eol_from = matched.get("eolFrom")
+eol_str = eol_from[:10] if isinstance(eol_from, str) and eol_from else "none"
+
+# Pick recommended supported cycle (prefer latest non-EOL LTS, else latest non-EOL)
+supported = [r for r in releases if isinstance(r, dict) and is_eol_flag(r) is False]
+lts_supported = [r for r in supported if r.get("isLts") is True]
+rec_pool = lts_supported if lts_supported else supported
+rec_pool.sort(key=lambda r: ver_key(r.get("name", "")), reverse=True)
+rec = str(rec_pool[0].get("name")) if rec_pool else "none"
+
+if eol_bool is True:
+    print(f"EOL|{cycle}|{eol_str}|{rec}")
+elif eol_bool is False:
+    print(f"SUPPORTED|{cycle}|{eol_str}|{rec}")
+else:
+    print(f"UNKNOWN|{cycle}|{eol_str}|{rec}")
+PYEOF
+)
+        if [[ -n "$py_out" ]]; then
+            echo "$py_out"
+            return 0
+        fi
+    fi
+
+    # 2. Fallback parser: jq
+    if command -v jq >/dev/null 2>&1; then
+        local jq_out
+        jq_out=$(jq -r --arg ver "$version" '
+            ((.result.releases // .data.releases // .releases // .) // []) as $rels
+            | ($ver | capture("^(?<maj>[0-9]+)(\\.(?<min>[0-9]+))?")? // {}) as $p
+            | [$ver, (if $p.min then "\($p.maj).\($p.min)" else empty end), (if $p.maj then $p.maj else empty end)] as $cands
+            | ([$cands[] as $c | $rels[] | select(.name == $c)] | first) as $m
+            | ([$rels[] | select(.isEol == false and .isLts == true)] | first) as $lts
+            | ([$rels[] | select(.isEol == false)] | first) as $sup
+            | (($lts // $sup).name // "none") as $rec
+            | if $m == null then
+                "UNKNOWN|\($ver)|none|none"
+              elif ($m.isEol == true) then
+                "EOL|\($m.name)|\($m.eolFrom // "none")|\($rec)"
+              elif ($m.isEol == false) then
+                "SUPPORTED|\($m.name)|\($m.eolFrom // "none")|\($rec)"
+              else
+                "UNKNOWN|\($m.name)|\($m.eolFrom // "none")|\($rec)"
+              end
+        ' "$cache_file" 2>/dev/null || true)
+        if [[ -n "$jq_out" ]]; then
+            echo "$jq_out"
+            return 0
+        fi
+    fi
+
+    # 3. Last-resort shell fallback: query single-release endpoint directly
+    local cand rel_file rel_json is_eol eol_from
+    local -a cands=("$version")
+    [[ "$version" =~ ^([0-9]+\.[0-9]+) ]] && cands+=("${BASH_REMATCH[1]}")
+    [[ "$version" =~ ^([0-9]+) ]] && cands+=("${BASH_REMATCH[1]}")
+
+    local seen_c=""
+    for cand in "${cands[@]}"; do
+        [[ "$seen_c" == *"|${cand}|"* ]] && continue
+        seen_c+="|${cand}|"
+        rel_file="$cache_dir/eol_${product}_${cand}.json"
+        if _eol_fetch_json "https://endoflife.date/api/v1/products/${product}/releases/${cand}" "$rel_file" && [[ -s "$rel_file" ]]; then
+            rel_json=$(cat "$rel_file" 2>/dev/null || true)
+            is_eol=$(printf '%s' "$rel_json" | grep -oE '"isEol"[[:space:]]*:[[:space:]]*(true|false)' | head -1 | sed -E 's/.*:[[:space:]]*(true|false)$/\1/')
+            eol_from=$(printf '%s' "$rel_json" | grep -oE '"eolFrom"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed -E 's/.*"([^"]+)"$/\1/')
+            [[ -z "$eol_from" ]] && eol_from="none"
+            if [[ "$is_eol" == "true" ]]; then
+                echo "EOL|${cand}|${eol_from}|none"
+                return 0
+            elif [[ "$is_eol" == "false" ]]; then
+                echo "SUPPORTED|${cand}|${eol_from}|none"
+                return 0
+            fi
+        fi
+    done
+
+    echo "UNKNOWN|${version}|none|none"
+}
+
+_eol_detect_pkg_ver() {
+    # Args: package name patterns...
+    # Outputs first matching installed upstream version
+    local pat pkg ver
+    if command -v dpkg-query >/dev/null 2>&1; then
+        for pat in "$@"; do
+            while IFS=$'\t' read -r st pkg ver; do
+                [[ "$st" == "install ok installed" && -n "$ver" ]] || continue
+                case "$pkg" in
+                    *-client*|*-common*|*-core*|*-contrib*|*-dev*|*-doc*|*-dbg*|*-postgis*|*-pgvector*) continue ;;
+                esac
+                _eol_strip_pkg_ver "$ver"
+                return 0
+            done < <(dpkg-query -W -f='${Status}\t${Package}\t${Version}\n' "$pat" 2>/dev/null || true)
+        done
+    elif command -v rpm >/dev/null 2>&1; then
+        for pat in "$@"; do
+            ver=$(rpm -q --qf '%{VERSION}\n' "$pat" 2>/dev/null | head -1 || true)
+            if [[ -n "$ver" && "$ver" != *"not installed"* ]]; then
+                _eol_strip_pkg_ver "$ver"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+check_third_party_software_eol() {
+    echo "[DEBUG] Checking Database, Web Server, and OpenSSH EOL status..."
+
+    DB_EOL_STATUS="N/A"
+    DB_EOL_DETAIL="No supported database server detected"
+    DB_EOL_FOUND=""
+    WEB_EOL_STATUS="N/A"
+    WEB_EOL_DETAIL="No web server detected"
+    WEB_EOL_FOUND=""
+    OPENSSH_EOL_STATUS="N/A"
+    OPENSSH_EOL_DETAIL="OpenSSH server not detected"
+    OPENSSH_VERSION=""
+    SOFTWARE_EOL_FINDINGS=""
+
+    local -a db_items=() web_items=() all_findings=()
+    local -a db_eol_list=() db_sup_list=() db_unk_list=()
+    local -a web_eol_list=() web_sup_list=() web_unk_list=()
+    local -A seen_sw=()
+
+    _eol_record() {
+        # Args: $1=category(db|web), $2=label, $3=slug, $4=version
+        local cat="$1" label="$2" slug="$3" ver="$4"
+        [[ -z "$ver" ]] && return 0
+
+        local clean_ver
+        clean_ver=$(printf '%s' "$ver" | grep -oE '[0-9]+(\.[0-9]+){0,2}' | head -1 || true)
+        [[ -z "$clean_ver" ]] && return 0
+
+        local cycle_key="$clean_ver"
+        [[ "$clean_ver" =~ ^([0-9]+\.[0-9]+) ]] && cycle_key="${BASH_REMATCH[1]}"
+        [[ "$slug" == "postgresql" && "$clean_ver" =~ ^([0-9]+) && ${BASH_REMATCH[1]} -ge 10 ]] && cycle_key="${BASH_REMATCH[1]}"
+        [[ "$slug" == "caddy" && "$clean_ver" =~ ^([0-9]+) ]] && cycle_key="${BASH_REMATCH[1]}"
+
+        local dedup="${cat}:${slug}:${cycle_key}"
+        [[ -n "${seen_sw[$dedup]:-}" ]] && return 0
+        seen_sw["$dedup"]=1
+
+        local res state cycle eol_date rec msg
+        if [[ "$slug" == "none" ]]; then
+            state="UNKNOWN"
+            cycle="$cycle_key"
+            eol_date="none"
+            rec="none"
+            msg="${label} ${clean_ver} (not tracked on endoflife.date - verify vendor lifecycle)"
+        else
+            res=$(_eol_api_lookup "$slug" "$clean_ver")
+            IFS='|' read -r state cycle eol_date rec <<< "$res"
+            case "$state" in
+                "EOL")
+                    msg="${label} ${clean_ver} (EOL"
+                    [[ "$eol_date" != "none" && -n "$eol_date" ]] && msg+=" since ${eol_date}"
+                    [[ "$rec" != "none" && -n "$rec" ]] && msg+="; recommended: ${label} ${rec}"
+                    msg+=")"
+                    ;;
+                "SUPPORTED")
+                    if [[ "$eol_date" != "none" && -n "$eol_date" ]]; then
+                        msg="${label} ${clean_ver} (Supported until ${eol_date})"
+                    else
+                        msg="${label} ${clean_ver} (Supported - no EOL date announced)"
+                    fi
+                    ;;
+                *)
+                    msg="${label} ${clean_ver} (EOL status unknown - could not verify via endoflife.date)"
+                    ;;
+            esac
+        fi
+
+        all_findings+=("$msg")
+        if [[ "$cat" == "db" ]]; then
+            db_items+=("$msg")
+            case "$state" in
+                "EOL")       db_eol_list+=("$msg") ;;
+                "SUPPORTED") db_sup_list+=("$msg") ;;
+                *)           db_unk_list+=("$msg") ;;
+            esac
+        else
+            web_items+=("$msg")
+            case "$state" in
+                "EOL")       web_eol_list+=("$msg") ;;
+                "SUPPORTED") web_sup_list+=("$msg") ;;
+                *)           web_unk_list+=("$msg") ;;
+            esac
+        fi
+    }
+
+    # --- Database detection (MariaDB, MySQL/Percona, PostgreSQL, MongoDB, Redis) ---
+    local mariadb_ver="" mysql_ver="" percona_ver="" pg_ver="" mongo_ver="" redis_ver="" bin_out=""
+
+    mariadb_ver=$(_eol_detect_pkg_ver mariadb-server 'mariadb-server-[0-9]*' MariaDB-server || true)
+    if [[ -z "$mariadb_ver" ]]; then
+        if command -v mariadbd >/dev/null 2>&1; then
+            bin_out=$(mariadbd --version 2>/dev/null || true)
+            mariadb_ver=$(printf '%s' "$bin_out" | grep -oiE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+        elif command -v mysqld >/dev/null 2>&1; then
+            bin_out=$(mysqld --version 2>/dev/null || true)
+            if printf '%s' "$bin_out" | grep -qi 'mariadb'; then
+                mariadb_ver=$(printf '%s' "$bin_out" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+            fi
+        elif command -v mysql >/dev/null 2>&1; then
+            bin_out=$(mysql --version 2>/dev/null || true)
+            if printf '%s' "$bin_out" | grep -qi 'mariadb'; then
+                mariadb_ver=$(printf '%s' "$bin_out" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+            fi
+        fi
+    fi
+    [[ -n "$mariadb_ver" ]] && _eol_record "db" "MariaDB" "mariadb" "$mariadb_ver"
+
+    percona_ver=$(_eol_detect_pkg_ver percona-server-server 'percona-server-server-[0-9]*' 'Percona-Server-server-*' || true)
+    if [[ -n "$percona_ver" ]]; then
+        _eol_record "db" "Percona Server (MySQL)" "mysql" "$percona_ver"
+    else
+        mysql_ver=$(_eol_detect_pkg_ver mysql-server mysql-community-server 'mysql-server-[0-9]*' || true)
+        if [[ -z "$mysql_ver" && -z "$mariadb_ver" ]]; then
+            if command -v mysqld >/dev/null 2>&1; then
+                bin_out=$(mysqld --version 2>/dev/null || true)
+                if ! printf '%s' "$bin_out" | grep -qiE 'mariadb|percona'; then
+                    mysql_ver=$(printf '%s' "$bin_out" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+                fi
+            fi
+        fi
+        [[ -n "$mysql_ver" ]] && _eol_record "db" "MySQL" "mysql" "$mysql_ver"
+    fi
+
+    pg_ver=$(_eol_detect_pkg_ver 'postgresql-[0-9]*' postgresql-server 'postgresql[0-9]*-server' postgresql || true)
+    if [[ -z "$pg_ver" ]] && command -v postgres >/dev/null 2>&1; then
+        pg_ver=$(postgres --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+){1,2}' | head -1 || true)
+    fi
+    [[ -n "$pg_ver" ]] && _eol_record "db" "PostgreSQL" "postgresql" "$pg_ver"
+
+    mongo_ver=$(_eol_detect_pkg_ver mongodb-org-server mongodb-server || true)
+    if [[ -z "$mongo_ver" ]] && command -v mongod >/dev/null 2>&1; then
+        mongo_ver=$(mongod --version 2>/dev/null | awk '/db version/{print $3; exit}' | tr -d 'v' || true)
+    fi
+    [[ -n "$mongo_ver" ]] && _eol_record "db" "MongoDB" "mongodb" "$mongo_ver"
+
+    redis_ver=$(_eol_detect_pkg_ver redis-server redis || true)
+    if [[ -z "$redis_ver" ]] && command -v redis-server >/dev/null 2>&1; then
+        redis_ver=$(redis-server --version 2>/dev/null | grep -oE 'v=[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | cut -d= -f2 || true)
+    fi
+    [[ -n "$redis_ver" ]] && _eol_record "db" "Redis" "redis" "$redis_ver"
+
+    if [[ ${#db_eol_list[@]} -gt 0 ]]; then
+        DB_EOL_STATUS="EOL versions present"
+        DB_EOL_FOUND=$(printf '%s; ' "${db_eol_list[@]}" | sed 's/; $//')
+        DB_EOL_DETAIL=$(printf '%s; ' "${db_items[@]}" | sed 's/; $//')
+    elif [[ ${#db_sup_list[@]} -gt 0 && ${#db_unk_list[@]} -eq 0 ]]; then
+        DB_EOL_STATUS="Good"
+        DB_EOL_DETAIL=$(printf '%s; ' "${db_sup_list[@]}" | sed 's/; $//')
+    elif [[ ${#db_items[@]} -gt 0 ]]; then
+        DB_EOL_STATUS="Unknown"
+        DB_EOL_DETAIL=$(printf '%s; ' "${db_items[@]}" | sed 's/; $//')
+    fi
+
+    # --- Web Server detection (Apache, Nginx, Caddy, LiteSpeed/OLS, lighttpd) ---
+    local apache_ver="" nginx_ver="" caddy_ver="" ls_ver="" lighttpd_ver=""
+
+    apache_ver=$(_eol_detect_pkg_ver apache2 httpd ea-apache24 || true)
+    if [[ -z "$apache_ver" ]]; then
+        if command -v apache2 >/dev/null 2>&1; then
+            apache_ver=$(apache2 -v 2>/dev/null | grep -oE 'Apache/[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | cut -d/ -f2 || true)
+        elif command -v httpd >/dev/null 2>&1; then
+            apache_ver=$(httpd -v 2>/dev/null | grep -oE 'Apache/[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | cut -d/ -f2 || true)
+        fi
+    fi
+    [[ -n "$apache_ver" ]] && _eol_record "web" "Apache HTTP Server" "apache-http-server" "$apache_ver"
+
+    nginx_ver=$(_eol_detect_pkg_ver nginx nginx-core nginx-full nginx-light nginx-extras || true)
+    if [[ -z "$nginx_ver" ]] && command -v nginx >/dev/null 2>&1; then
+        nginx_ver=$(nginx -v 2>&1 | grep -oE 'nginx/[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | cut -d/ -f2 || true)
+    fi
+    [[ -n "$nginx_ver" ]] && _eol_record "web" "Nginx" "nginx" "$nginx_ver"
+
+    caddy_ver=$(_eol_detect_pkg_ver caddy || true)
+    if [[ -z "$caddy_ver" ]] && command -v caddy >/dev/null 2>&1; then
+        caddy_ver=$(caddy version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+    fi
+    [[ -n "$caddy_ver" ]] && _eol_record "web" "Caddy" "caddy" "$caddy_ver"
+
+    if [[ -f /usr/local/lsws/VERSION ]]; then
+        ls_ver=$(head -1 /usr/local/lsws/VERSION 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)
+        [[ -n "$ls_ver" ]] && _eol_record "web" "LiteSpeed/OpenLiteSpeed" "none" "$ls_ver"
+    else
+        ls_ver=$(_eol_detect_pkg_ver openlitespeed litespeed || true)
+        [[ -n "$ls_ver" ]] && _eol_record "web" "LiteSpeed/OpenLiteSpeed" "none" "$ls_ver"
+    fi
+
+    lighttpd_ver=$(_eol_detect_pkg_ver lighttpd || true)
+    if [[ -z "$lighttpd_ver" ]] && command -v lighttpd >/dev/null 2>&1; then
+        lighttpd_ver=$(lighttpd -v 2>/dev/null | grep -oE 'lighttpd/[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | cut -d/ -f2 || true)
+    fi
+    [[ -n "$lighttpd_ver" ]] && _eol_record "web" "lighttpd" "none" "$lighttpd_ver"
+
+    if [[ ${#web_eol_list[@]} -gt 0 ]]; then
+        WEB_EOL_STATUS="EOL versions present"
+        WEB_EOL_FOUND=$(printf '%s; ' "${web_eol_list[@]}" | sed 's/; $//')
+        WEB_EOL_DETAIL=$(printf '%s; ' "${web_items[@]}" | sed 's/; $//')
+    elif [[ ${#web_sup_list[@]} -gt 0 && ${#web_unk_list[@]} -eq 0 ]]; then
+        WEB_EOL_STATUS="Good"
+        WEB_EOL_DETAIL=$(printf '%s; ' "${web_sup_list[@]}" | sed 's/; $//')
+    elif [[ ${#web_items[@]} -gt 0 ]]; then
+        WEB_EOL_STATUS="Unknown"
+        WEB_EOL_DETAIL=$(printf '%s; ' "${web_items[@]}" | sed 's/; $//')
+    fi
+
+    # --- OpenSSH detection (tied to OS vendor lifecycle; not tracked on endoflife.date) ---
+    OPENSSH_VERSION=$(_eol_detect_pkg_ver openssh-server || true)
+    if [[ -z "$OPENSSH_VERSION" ]]; then
+        if command -v sshd >/dev/null 2>&1; then
+            OPENSSH_VERSION=$(sshd -V 2>&1 | grep -oE 'OpenSSH_[0-9]+\.[0-9]+p?[0-9]*' | head -1 | sed 's/^OpenSSH_//' || true)
+        elif command -v ssh >/dev/null 2>&1; then
+            OPENSSH_VERSION=$(ssh -V 2>&1 | grep -oE 'OpenSSH_[0-9]+\.[0-9]+p?[0-9]*' | head -1 | sed 's/^OpenSSH_//' || true)
+        fi
+    fi
+
+    if [[ -n "$OPENSSH_VERSION" ]]; then
+        if [[ "$EOL_STATUS" == "End of Life" ]]; then
+            OPENSSH_EOL_STATUS="End of Life"
+            OPENSSH_EOL_DETAIL="OpenSSH ${OPENSSH_VERSION} (OS vendor-managed; ${OS_NAME} ${OS_VERSION} is EOL, security backports ended)"
+        elif [[ "$EOL_STATUS" == "Supported" ]]; then
+            OPENSSH_EOL_STATUS="Good"
+            OPENSSH_EOL_DETAIL="OpenSSH ${OPENSSH_VERSION} (OS vendor-managed; security patches backported by ${OS_NAME} ${OS_VERSION})"
+        else
+            OPENSSH_EOL_STATUS="Unknown"
+            OPENSSH_EOL_DETAIL="OpenSSH ${OPENSSH_VERSION} (OS vendor-managed; not tracked separately on endoflife.date)"
+        fi
+        all_findings+=("$OPENSSH_EOL_DETAIL")
+    fi
+
+    if [[ ${#all_findings[@]} -gt 0 ]]; then
+        SOFTWARE_EOL_FINDINGS=$(printf '%s\n' "${all_findings[@]}")
+    fi
+
+    # Build combined Software Stack status & detail (leaves PHP_EOL_STATUS/DETAIL unchanged)
+    local -a stack_parts=("PHP: ${PHP_EOL_DETAIL:-Unknown}")
+    local stack_has_eol=0 stack_all_good=1
+
+    [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
+    [[ "$PHP_EOL_STATUS" != *"Good"* ]] && stack_all_good=0
+
+    if [[ "$DB_EOL_STATUS" != "N/A" ]]; then
+        stack_parts+=("DB: $DB_EOL_DETAIL")
+        [[ "$(portal_status "$DB_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
+        [[ "$DB_EOL_STATUS" != "Good" ]] && stack_all_good=0
+    fi
+    if [[ "$WEB_EOL_STATUS" != "N/A" ]]; then
+        stack_parts+=("Web: $WEB_EOL_DETAIL")
+        [[ "$(portal_status "$WEB_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
+        [[ "$WEB_EOL_STATUS" != "Good" ]] && stack_all_good=0
+    fi
+    if [[ "$OPENSSH_EOL_STATUS" != "N/A" ]]; then
+        stack_parts+=("OpenSSH: $OPENSSH_EOL_DETAIL")
+        [[ "$(portal_status "$OPENSSH_EOL_STATUS")" == "RED" ]] && stack_has_eol=1
+        [[ "$OPENSSH_EOL_STATUS" != "Good" ]] && stack_all_good=0
+    fi
+
+    if (( stack_has_eol == 1 )); then
+        SOFTWARE_STACK_STATUS="EOL versions present"
+    elif (( stack_all_good == 1 )); then
+        SOFTWARE_STACK_STATUS="Good"
+    else
+        SOFTWARE_STACK_STATUS="Unknown"
+    fi
+    SOFTWARE_STACK_DETAIL=$(printf '%s; ' "${stack_parts[@]}" | sed 's/; $//')
+
+    echo "[DEBUG] Database EOL : $DB_EOL_STATUS - $DB_EOL_DETAIL"
+    echo "[DEBUG] Web Server EOL : $WEB_EOL_STATUS - $WEB_EOL_DETAIL"
+    echo "[DEBUG] OpenSSH EOL : $OPENSSH_EOL_STATUS - $OPENSSH_EOL_DETAIL"
+    echo "[DEBUG] Software Stack : $SOFTWARE_STACK_STATUS - $SOFTWARE_STACK_DETAIL"
+
+    export DB_EOL_STATUS DB_EOL_DETAIL DB_EOL_FOUND \
+           WEB_EOL_STATUS WEB_EOL_DETAIL WEB_EOL_FOUND \
+           OPENSSH_EOL_STATUS OPENSSH_EOL_DETAIL OPENSSH_VERSION \
+           SOFTWARE_EOL_FINDINGS SOFTWARE_STACK_STATUS SOFTWARE_STACK_DETAIL
+}
+
 check_php_functions_security() {
     echo "[DEBUG] Checking PHP functions security..."
     PHP_FUNC_STATUS="Unknown"
@@ -2097,10 +2584,29 @@ get_red_issue_and_rec() {
             ITEM_RECOMMENDATION="Running End Of Life Operating system is a major security risk as it would contain unpatched vulnerabilities and exploits that could be used to hack your server and steal critical business data & personally identifiable information of your customers. We recommend arranging a migration of websites and services to a new server as soon as possible as it is not feasible to upgrade the End Of Life Operating system."
             ;;
         "software_stack")
-            local eol_php
-            eol_php=$(get_formatted_eol_php)
-            ITEM_ISSUE="End of Life PHP version(s) detected: $eol_php"
-            ITEM_RECOMMENDATION="$eol_php reached End of Life, and are no longer receiving any security patches from PHP. This means it will no longer have security support and could be exposed to unpatched security vulnerabilities. We recommend to update PHP version to 8.2 or higher."
+            local -a stack_issues=() stack_recs=()
+            if [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]]; then
+                local eol_php
+                eol_php=$(get_formatted_eol_php)
+                stack_issues+=("End of Life PHP version(s) detected: $eol_php")
+                stack_recs+=("$eol_php reached End of Life, and are no longer receiving any security patches from PHP. This means it will no longer have security support and could be exposed to unpatched security vulnerabilities. We recommend to update PHP version to 8.2 or higher.")
+            fi
+            if [[ "$(portal_status "$DB_EOL_STATUS")" == "RED" ]]; then
+                stack_issues+=("End of Life database version(s) detected: ${DB_EOL_FOUND:-$DB_EOL_DETAIL}")
+                stack_recs+=("Installed database version(s) reached End of Life and no longer receive upstream security patches. We recommend planning an upgrade to a supported release (see details for recommended version).")
+            fi
+            if [[ "$(portal_status "$WEB_EOL_STATUS")" == "RED" ]]; then
+                stack_issues+=("End of Life web server version(s) detected: ${WEB_EOL_FOUND:-$WEB_EOL_DETAIL}")
+                stack_recs+=("Installed web server version(s) reached End of Life and no longer receive upstream security patches. We recommend upgrading to a supported release (see details for recommended version).")
+            fi
+            if [[ "$(portal_status "$OPENSSH_EOL_STATUS")" == "RED" ]]; then
+                stack_issues+=("OpenSSH security support ended with EOL OS ($OS_NAME $OS_VERSION): $OPENSSH_EOL_DETAIL")
+                stack_recs+=("OpenSSH receives security backports from the OS vendor. Since $OS_NAME $OS_VERSION is End of Life, migrate to a supported OS release to restore OpenSSH security updates.")
+            fi
+            if [[ ${#stack_issues[@]} -gt 0 ]]; then
+                ITEM_ISSUE=$(printf '%s; ' "${stack_issues[@]}" | sed 's/; $//')
+                ITEM_RECOMMENDATION=$(printf '%s ' "${stack_recs[@]}" | sed 's/ $//')
+            fi
             ;;
         "tmp_security")
             ITEM_ISSUE="/tmp directory is not mounted with noexec."
@@ -2245,7 +2751,7 @@ generate_issues_and_recommendations_log() {
         "Recent Last Backup|backup_last|Backup"
         "Size Of Last Backup|backup_size|Backup"
         "Operating System EOL|os_eol|Software Life Time"
-        "Software Stack (PHP EOL)|software_stack|Software Life Time"
+        "Software Stack|software_stack|Software Life Time"
         "/tmp Security|tmp_security|Proactive Defence"
         "Reboot Procedure|reboot_procedure|Proactive Defence"
         "IP RDNS|ip_rdns|Proactive Defence"
@@ -2305,12 +2811,15 @@ generate_smart_summary() {
         && os_lifetime_line="GREEN" \
         || os_lifetime_line="RED"
 
-    if [[ "$EOL_STATUS" == "Supported" && "$PHP_EOL_STATUS" == *"Good"* ]]; then
+    if [[ "$(portal_status "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}")" == "RED" ]]; then
+        stack_status="RED"
+        stack_detail="OS: $EOL_STATUS - ${SOFTWARE_STACK_DETAIL:-PHP: $PHP_EOL_DETAIL}"
+    elif [[ "$EOL_STATUS" == "Supported" && "$PHP_EOL_STATUS" == *"Good"* && "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}" == "Good" ]]; then
         stack_status="GREEN"
-        stack_detail="OS and PHP stack are vendor-supported"
+        stack_detail="OS and software stack are vendor-supported (${SOFTWARE_STACK_DETAIL:-PHP: $PHP_EOL_DETAIL})"
     else
         stack_status="CHECK"
-        stack_detail="OS: $EOL_STATUS - PHP: $PHP_EOL_DETAIL"
+        stack_detail="OS: $EOL_STATUS - ${SOFTWARE_STACK_DETAIL:-PHP: $PHP_EOL_DETAIL}"
     fi
 
     cp_lt_status="N/A"
@@ -2482,7 +2991,7 @@ generate_detailed_log() {
         report_item "Control Panel" "N/A" "No control panel installed on this server"
         report_item "Operating System" "$EOL_STATUS" "$DISTRO_NAME" "os_eol"
         report_item "CMS Lifetime" "$OUTDATED_CMS_STATUS" "$OUTDATED_CMS_DETAIL" "cms_update"
-        report_item "Software Stack" "$PHP_EOL_STATUS" "$PHP_EOL_DETAIL" "software_stack"
+        report_item "Software Stack" "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}" "${SOFTWARE_STACK_DETAIL:-$PHP_EOL_DETAIL}" "software_stack"
         echo
         echo "============================================================="
         echo " PROACTIVE DEFENCE"
@@ -2525,6 +3034,7 @@ EOF
         findings_section "WEB SERVER UPDATES ($HTTPD_UPDATE_COUNT)" "$HTTPD_UPDATE_LIST"
         findings_section "DATABASE UPDATES ($MYSQL_UPDATE_COUNT)" "$MYSQL_UPDATE_LIST"
         findings_section "OTHER SOFTWARE UPDATES ($OTHER_UPDATE_COUNT)" "$OTHER_UPDATE_LIST"
+        findings_section "SOFTWARE EOL CHECK (endoflife.date)" "$SOFTWARE_EOL_FINDINGS"
         findings_section "MALWARE SCAN ($(portal_status "$MALWARE_RESULT_STATUS"))" "$MALWARE_RESULT_DETAIL"
         if [[ -f /root/scripts/malware-details-report.txt ]]; then
             findings_section "MALWARE REPORT ENTRIES" "$(grep '^File: ' /root/scripts/malware-details-report.txt 2>/dev/null || true)"
@@ -2610,7 +3120,7 @@ tui_get_cat_items() {
             echo "Control Panel|N/A|No control panel installed on this server|control_panel"
             echo "Operating System EOL|$(portal_status "$EOL_STATUS")|${DISTRO_NAME:-Linux} ${OS_VERSION:-} (${EOL_STATUS:-Supported})|os_eol"
             echo "CMS Lifetime|$(portal_status "$OUTDATED_CMS_STATUS")|${OUTDATED_CMS_DETAIL:-None}|cms_update"
-            echo "Software Stack (PHP)|$(portal_status "$PHP_EOL_STATUS")|${PHP_EOL_DETAIL:-All versions supported}|software_stack"
+            echo "Software Stack|$(portal_status "${SOFTWARE_STACK_STATUS:-$PHP_EOL_STATUS}")|${SOFTWARE_STACK_DETAIL:-${PHP_EOL_DETAIL:-All versions supported}}|software_stack"
             ;;
         5)
             echo "/tmp Security|$(portal_status "$TMP_SEC_STATUS")|${TMP_SEC_DETAIL:-Warning}|tmp_security"
@@ -2949,11 +3459,18 @@ tui_get_item_details() {
             if command -v get_formatted_eol_php >/dev/null 2>&1; then
                 eol_php=$(get_formatted_eol_php 2>/dev/null || true)
             fi
-            if [[ "$st" == "RED" ]]; then
-                ITEM_FINDINGS="Installed PHP: ${PHP_VERSIONS:-None}${NL}EOL Versions: ${eol_php:-$PHP_EOL_DETAIL}"
+            local stack_findings="Installed PHP: ${PHP_VERSIONS:-None}"
+            if [[ "$(portal_status "$PHP_EOL_STATUS")" == "RED" ]]; then
+                stack_findings+="${NL}PHP EOL: ${eol_php:-$PHP_EOL_DETAIL}"
             else
-                ITEM_FINDINGS="Installed PHP: ${PHP_VERSIONS:-None}${NL}Status: All versions are actively supported."
-                ITEM_RECOMMENDATION="PHP stack is current."
+                stack_findings+="${NL}PHP Status: ${PHP_EOL_DETAIL:-All versions are actively supported.}"
+            fi
+            [[ -n "${DB_EOL_DETAIL:-}" && "${DB_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}Database: $DB_EOL_DETAIL"
+            [[ -n "${WEB_EOL_DETAIL:-}" && "${WEB_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}Web Server: $WEB_EOL_DETAIL"
+            [[ -n "${OPENSSH_EOL_DETAIL:-}" && "${OPENSSH_EOL_STATUS:-N/A}" != "N/A" ]] && stack_findings+="${NL}OpenSSH: $OPENSSH_EOL_DETAIL"
+            ITEM_FINDINGS="$stack_findings"
+            if [[ "$st" != "RED" ]]; then
+                ITEM_RECOMMENDATION="Software stack lifecycle status verified."
             fi
             ;;
         "tmp_security")
@@ -4213,6 +4730,7 @@ main() {
     check_backup_extended
     check_php_and_users
     check_php_eol
+    check_third_party_software_eol
     check_php_functions_security
 
     check_malware_scan_results
